@@ -1293,10 +1293,10 @@ int main(int argc, char ** argv) {
     // Request flags byte: bits[1:0]=count_enc, bits[3:2]=token_enc, bits[5:4]=prob_enc (off/u8/u16/u24).
     // Reserved bits [7:6] MUST be zero — non-zero terminates session with ERR_SESSION_TERMINATED.
     const auto handle_raw_tokens = [&ctx_server, &params](const httplib::Request & req, httplib::Response & res) {
-        // Validate Content-Type for binary input (v0.2 accepts both legacy and new types).
+        // Validate Content-Type for binary input — only v0.2 protocol supported.
         std::string ct = req.get_header_value("Content-Type");
         if (ct.find("application/octet-stream") == std::string::npos &&
-            ct.find("application/vnd.ik-llama.tokens") == std::string::npos) {
+            ct.find("application/vnd.ik-llama.tokens.v2+binary") == std::string::npos) {
             res_err(res, format_error_response(
                 "Binary token endpoint requires Content-Type: application/octet-stream or application/vnd.ik-llama.tokens.v2+binary",
                 ERROR_TYPE_INVALID_REQUEST));
@@ -1521,7 +1521,7 @@ int main(int argc, char ** argv) {
             auto rd = std::make_shared<server_response_reader>(ctx_server);
 
             if (!use_binary_stream) {
-                // Original non-streaming JSON path — unchanged from v0.1 behavior.
+                // Non-streaming JSON response path (fallback for clients that don't support binary streaming).
                 auto all_results = rd->wait_for_all(req.is_connection_closed);
                 if (all_results.is_terminated) return;
                 if (all_results.error) {
