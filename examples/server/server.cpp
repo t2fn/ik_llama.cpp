@@ -1472,7 +1472,7 @@ int main(int argc, char ** argv) {
         bool use_binary_stream = false;
         std::string accept_header = req.get_header_value("Accept");
         LOG_INF("Binary detection: Accept header = '%s'", accept_header.c_str());
-        if (accept_header.find("application/vnd.ik-llama.binary+stream") != std::string::npos) {
+        if (accept_header.find("application/vnd.llama.binary+stream") != std::string::npos) {
             use_binary_stream = true;
             LOG_INF("Binary streaming: enabled");
         }
@@ -1539,7 +1539,7 @@ int main(int argc, char ** argv) {
                 // 1.0 binary streaming path — use chunked content provider for incremental delivery.
                 // Each StreamChunk is flushed immediately as it's generated, rather than buffered
                 // and sent all at once at the end. This enables true low-latency streaming from
-                // ik-llama to go-ikollama-server with no aggregation logic on this side.
+                // go-ikollama-server with no aggregation logic on this side.
                 LOG_INF("1.0 Binary streaming: entering chunked provider path, res.status=%d before", res.status);
 
                 // Heap-allocate shared state so it persists beyond handle_raw_tokens scope.
