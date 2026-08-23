@@ -273,7 +273,7 @@ bool server_sent_oai_resp_event(httplib::DataSink& sink, const json& data);
 
 bool server_sent_anthropic_event(httplib::DataSink& sink, const json& data);
 
-// Binary streaming support for /api/raw_tokens endpoint (v0.2 protocol)
+// Binary streaming support for /api/raw_tokens endpoint (1.0 protocol)
 
 // --- Stream chunk types (server→client) ---
 enum BinaryStreamChunkType : uint8_t {
@@ -339,10 +339,10 @@ enum BinaryEncodingSelector : uint8_t {
     ENCODING_GOLOMB_RICE  = 0xC0,   // Golomb-Rice delta encoding with parameter b (default=4).
 };
 
-// --- v0.2 protocol version byte ---
+// --- 1.0 protocol version byte ---
 #define BINARY_STREAM_VERSION 0x02
 
-// --- v0.2 flag bitmasks (matching Go bintokens package). ---
+// --- 1.0 flag bitmasks (matching Go bintokens package). ---
 #define BINARY_COUNT_ENCODING_MASK   ((uint8_t)0x03)
 #define BINARY_TOKEN_ENCODING_MASK   ((uint8_t)0x0C)
 #define BINARY_PROB_ENCODING_MASK    ((uint8_t)0x30)

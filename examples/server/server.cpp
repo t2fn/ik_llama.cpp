@@ -1287,23 +1287,23 @@ int main(int argc, char ** argv) {
             OAICOMPAT_TYPE_NONE);
     };
 
-    // Binary token input handler - v0.2 self-describing wire format.
+    // Binary token input handler - 1.0 self-describing wire format.
     // Wire format: [config_chunks...][request_chunk] where each chunk is [type:u8][flags:u8]
     // Config chunks are CFG_MAX_TOKENS..CFG_PRESENCE_PENALTY (0x10-0x86), followed by request type 0x01/0x02.
     // Request flags byte: bits[1:0]=count_enc, bits[3:2]=token_enc, bits[5:4]=prob_enc (off/u8/u16/u24).
     // Reserved bits [7:6] MUST be zero — non-zero terminates session with ERR_SESSION_TERMINATED.
     const auto handle_raw_tokens = [&ctx_server, &params](const httplib::Request & req, httplib::Response & res) {
-        // Validate Content-Type for binary input — only v0.2 protocol supported.
+        // Validate Content-Type for binary input — only 1.0 protocol supported.
         std::string ct = req.get_header_value("Content-Type");
         if (ct.find("application/octet-stream") == std::string::npos &&
-            ct.find("application/vnd.ik-llama.tokens.v2+binary") == std::string::npos) {
+            ct.find("application/vnd.llama.tokens") == std::string::npos) {
             res_err(res, format_error_response(
-                "Binary token endpoint requires Content-Type: application/octet-stream or application/vnd.ik-llama.tokens.v2+binary",
+                "Binary token endpoint requires Content-Type: application/octet-stream or application/vnd.llama.tokens",
                 ERROR_TYPE_INVALID_REQUEST));
             return;
         }
 
-        // v0.2 minimum: at least 2 bytes (type + flags for the request chunk).
+        // 1.0 minimum: at least 2 bytes (type + flags for the request chunk).
         if (req.body.size() < 2) {
             res_err(res, format_error_response("Request body too small for binary tokens", ERROR_TYPE_INVALID_REQUEST));
             return;
@@ -1397,7 +1397,7 @@ int main(int argc, char ** argv) {
             res_err(res, format_error_response("Token count must be > 0", ERROR_TYPE_INVALID_REQUEST));
             return;
         }
-        LOG_INF("v0.2 binary request: type=%d flags=0x%02X count=%llu count_enc=%d token_enc=%d prob_enc=%d",
+        LOG_INF("1.0 binary request: type=%d flags=0x%02X count=%llu count_enc=%d token_enc=%d prob_enc=%d",
                 req_type, (unsigned)flags, (unsigned long long)token_count,
                 (int)(count_enc & 0x03), (int)((flags >> 2) & 0x03), (int)((flags >> 4) & 0x03));
 
@@ -1405,7 +1405,7 @@ int main(int argc, char ** argv) {
         uint8_t token_enc = (uint8_t)((flags >> 2) & 0x03);
         int token_bytes = encoding_width_to_bytes(token_enc);
         if (token_bytes <= 0 || pos + (size_t)token_count * token_bytes > req.body.size()) {
-            res_err(res, format_error_response("Truncated token data in v0.2 request", ERROR_TYPE_INVALID_REQUEST));
+            res_err(res, format_error_response("Truncated token data in 1.0 request", ERROR_TYPE_INVALID_REQUEST));
             return;
         }
 
@@ -1464,7 +1464,7 @@ int main(int argc, char ** argv) {
         bool has_probs = (prob_enc != 0);
         int prob_bytes = prob_to_pair_bytes(prob_enc);
 
-        LOG_INF("v0.2 binary request complete: %llu tokens, config_overrides=%d, probs=%s (%d bytes/pair)",
+        LOG_INF("1.0 binary request complete: %llu tokens, config_overrides=%d, probs=%s (%d bytes/pair)",
                 (unsigned long long)token_count, has_configs ? 1 : 0,
                 has_probs ? "yes" : "no", prob_bytes);
 
@@ -1536,11 +1536,11 @@ int main(int argc, char ** argv) {
                 }
                 res_ok(res, arr[0]);  // Single response
             } else {
-                // v0.2 binary streaming path — use chunked content provider for incremental delivery.
+                // 1.0 binary streaming path — use chunked content provider for incremental delivery.
                 // Each StreamChunk is flushed immediately as it's generated, rather than buffered
                 // and sent all at once at the end. This enables true low-latency streaming from
                 // ik-llama to go-ikollama-server with no aggregation logic on this side.
-                LOG_INF("v0.2 Binary streaming: entering chunked provider path, res.status=%d before", res.status);
+                LOG_INF("1.0 Binary streaming: entering chunked provider path, res.status=%d before", res.status);
 
                 // Heap-allocate shared state so it persists beyond handle_raw_tokens scope.
                 // The inference thread (detached) and chunked_provider callback both access this.
@@ -1569,7 +1569,7 @@ int main(int argc, char ** argv) {
                 // immediately. The provider callback blocks on chunks_cv.wait() until inference pushes chunks.
                 // Capture state by VALUE so refcount stays >=1 even after handle_raw_tokens returns.
                 auto chunked_provider = [&, state](size_t /*offset*/, httplib::DataSink &sink) -> bool {
-                    LOG_INF("v0.2:[provider@%lums] provider callback invoked, checking queue", state->log_ts());
+                    LOG_INF("1.0:[provider@%lums] provider callback invoked, checking queue", state->log_ts());
 
                     // Block until: (1) a chunk is available, OR (2) generation disconnected/completed AND queue drained.
                     std::unique_lock<std::mutex> lock(state->chunks_mutex);
@@ -1582,20 +1582,20 @@ int main(int argc, char ** argv) {
                         return false;
                     };
 
-                    LOG_INF("v0.2:[provider@%lums] provider entering CV wait, pending_chunks.size()=%zu", state->log_ts(), state->pending_chunks.size());
+                    LOG_INF("1.0:[provider@%lums] provider entering CV wait, pending_chunks.size()=%zu", state->log_ts(), state->pending_chunks.size());
                     state->chunks_cv.wait(lock, [&]{ return !state->pending_chunks.empty() || should_stop(); });
-                    LOG_INF("v0.2:[provider@%lums] provider woken from CV wait, pending_chunks.size()=%zu gen_complete=%d client_disc=%d", state->log_ts(), state->pending_chunks.size(), state->generation_complete.load(), state->client_disconnected.load());
+                    LOG_INF("1.0:[provider@%lums] provider woken from CV wait, pending_chunks.size()=%zu gen_complete=%d client_disc=%d", state->log_ts(), state->pending_chunks.size(), state->generation_complete.load(), state->client_disconnected.load());
 
                     // If client disconnected AND queue is empty, stop sending.
                     if (state->client_disconnected.load() && state->pending_chunks.empty()) {
-                        LOG_INF("v0.2:[provider@%lums] client disconnected + queue drained -> stopping", state->log_ts());
+                        LOG_INF("1.0:[provider@%lums] client disconnected + queue drained -> stopping", state->log_ts());
                         sink.done();  // Signal end of streaming to httplib.
                         return false;
                     }
 
                     if (state->pending_chunks.empty()) {
                         // Generation complete and no more chunks — end the stream normally.
-                        LOG_INF("v0.2:[provider@%lums] generation_complete + empty queue -> returning false", state->log_ts());
+                        LOG_INF("1.0:[provider@%lums] generation_complete + empty queue -> returning false", state->log_ts());
                         sink.done();  // Signal end of streaming to httplib.
                         return false;
                     }
@@ -1603,19 +1603,19 @@ int main(int argc, char ** argv) {
                     auto& chunk = state->pending_chunks.front();
                     bool wrote = sink.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
                     state->pending_chunks.erase(state->pending_chunks.begin());
-                    LOG_INF("v0.2:[provider@%lums] wrote %zu bytes to socket (queue depth now %zu)", state->log_ts(), chunk.size(), state->pending_chunks.size());
+                    LOG_INF("1.0:[provider@%lums] wrote %zu bytes to socket (queue depth now %zu)", state->log_ts(), chunk.size(), state->pending_chunks.size());
                     return wrote;  // Return true if write succeeded, false otherwise.
                 };
 
                 auto on_complete = [&](bool success) {
-                    LOG_INF("v0.2: chunked content provider completed (success=%d)", success);
+                    LOG_INF("1.0: chunked content provider completed (success=%d)", success);
                 };
                 res.set_chunked_content_provider("application/octet-stream", chunked_provider, on_complete);
-                LOG_INF("v0.2: set_chunked_content_provider called, is_chunked=%d content_provider_=%p",
+                LOG_INF("1.0: set_chunked_content_provider called, is_chunked=%d content_provider_=%p",
                         (int)res.is_chunked_content_provider_, res.content_provider_ ? (void*)1 : (void*)0);
 
                 // Verify the response was set up correctly.
-                LOG_INF("v0.2: response headers after set_chunked_content_provider:");
+                LOG_INF("1.0: response headers after set_chunked_content_provider:");
                 for (auto& [key, val] : res.headers) {
                     LOG_INF("  %s: %s", key.c_str(), val.c_str());
                 }
@@ -1681,7 +1681,7 @@ int main(int argc, char ** argv) {
                     }
                     state->chunks_cv.notify_one();  // wake provider — it's blocked waiting for data.
                     state->config_reply_sent = true;
-                    LOG_INF("v0.2:[gen@%lums] ConfigReply pushed (%zu bytes, total_cfgs=%d)", state->log_ts(), cfg_buf.size(), total_cfgs);
+                    LOG_INF("1.0:[gen@%lums] ConfigReply pushed (%zu bytes, total_cfgs=%d)", state->log_ts(), cfg_buf.size(), total_cfgs);
                 }
 
                 // --- Critical fix: post_tasks synchronously, then run polling loop on separate thread. ---
@@ -1696,7 +1696,7 @@ int main(int argc, char ** argv) {
                 // CRITICAL: Capture rd by VALUE in the lambda (not reference) so it stays alive until the
                 // detached thread completes. If captured by reference, rd would be destroyed when handle_raw_tokens
                 // returns, calling stop() and removing all waiting tasks before inference even starts!
-                LOG_INF("v0.2 binary: calling post_tasks synchronously to start inference");
+                LOG_INF("1.0 binary: calling post_tasks synchronously to start inference");
                 rd->post_tasks(std::move(tasks));
 
                 // Launch polling loop on a separate thread so handle_raw_tokens can return immediately.
@@ -1706,7 +1706,7 @@ int main(int argc, char ** argv) {
                 // This prevents stop() from being called when handle_raw_tokens returns and destroys local rd.
                 // Capture state by VALUE so refcount stays >=1 even after handle_raw_tokens returns.
                 auto inference_thread = std::thread([&, rd = std::move(rd), state]( ) {
-                    LOG_INF("v0.2: polling loop started on separate thread");
+                    LOG_INF("1.0: polling loop started on separate thread");
 
                     auto should_stop = []() -> bool { return false; };
                     int poll_count = 0;
@@ -1715,7 +1715,7 @@ int main(int argc, char ** argv) {
                     while (poll_count < max_polls) {
                         auto result = rd->next(should_stop);
                         if (!result) {
-                            LOG_INF("v0.2: rd->next() returned nullptr after %d polls", poll_count);
+                            LOG_INF("1.0: rd->next() returned nullptr after %d polls", poll_count);
                             break;
                         }
 
@@ -1724,10 +1724,10 @@ int main(int argc, char ** argv) {
                         bool is_final = dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr;
 
                         if (result->is_stop()) {
-                            LOG_INF("v0.2: received stop result, breaking after %d polls", poll_count);
+                            LOG_INF("1.0: received stop result, breaking after %d polls", poll_count);
                             break;
                         }
-                        LOG_INF("v0.2 binary: received result #%d", poll_count);
+                        LOG_INF("1.0 binary: received result #%d", poll_count);
 
                         if (is_partial) {
                             auto* partial = dynamic_cast<server_task_result_cmpl_partial*>(result.get());
@@ -1765,7 +1765,7 @@ int main(int argc, char ** argv) {
                                 }
                             }
 
-                            // Build v0.2 chunk: [type][flags][count:auto][tokens:auto*count][probs?][text_len:u16][text]
+                            // Build 1.0 chunk: [type][flags][count:auto][tokens:auto*count][probs?][text_len:u16][text]
                             std::vector<uint8_t> chunk_buf;
 
                             // Type byte (0x04 for both thinking and text reply).
@@ -1814,7 +1814,7 @@ int main(int argc, char ** argv) {
                             }
                             state->chunks_cv.notify_one();  // wake provider immediately.
 
-                            LOG_INF("v0.2:[gen@%lums] sent %s chunk: %zu tokens, %zu bytes text (queue depth now %zu)",
+                            LOG_INF("1.0:[gen@%lums] sent %s chunk: %zu tokens, %zu bytes text (queue depth now %zu)",
                                     state->log_ts(), has_reasoning ? "thinking" : "text", token_ids.size(), text_delta.size(), state->pending_chunks.size());
 
                         } else if (is_final) {
@@ -1854,9 +1854,9 @@ int main(int argc, char ** argv) {
                             state->generation_complete.store(true);
                             state->chunks_cv.notify_one();  // wake provider — it will see empty queue + done flag and return false.
 
-                            LOG_INF("v0.2:[gen@%lums] Finished chunk pushed (%zu bytes, stop=%d pred=%d eval=%d)", state->log_ts(), finished_buf.size(), stop_reason, pred_count, eval_count);
+                            LOG_INF("1.0:[gen@%lums] Finished chunk pushed (%zu bytes, stop=%d pred=%d eval=%d)", state->log_ts(), finished_buf.size(), stop_reason, pred_count, eval_count);
                         } else {
-                            LOG_INF("v0.2 binary streaming: unknown result type, skipping\n");
+                            LOG_INF("1.0 binary streaming: unknown result type, skipping\n");
                         }
                     }
 
@@ -1873,7 +1873,7 @@ int main(int argc, char ** argv) {
             if (!use_binary_stream) {
                 res_err(res, format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
             } else {
-                // Write error chunk in v0.2 format: [0xFF][flags=0][code:u8][text_len:u16 LE][text].
+                // Write error chunk in 1.0 format: [0xFF][flags=0][code:u8][text_len:u16 LE][text].
                 std::vector<uint8_t> err_buf;
                 err_buf.push_back(BINARY_CHUNK_ERROR);
                 err_buf.push_back(0x00);  // flags.

@@ -2020,7 +2020,7 @@ std::string safe_json_to_str(const json& data) {
     return data.dump(-1, ' ', false, json::error_handler_t::replace);
 }
 
-// --- Binary protocol v0.2 config override application ---
+// --- Binary protocol 1.0 config override application ---
 
 bool apply_config_overrides(std::map<uint8_t, uint32_t>& uint_configs,
                             std::map<uint8_t, float>& float_configs,
