@@ -1,4 +1,5 @@
 #include "server-common.h"
+#include "server-task.h"
 
 #include <algorithm>
 
@@ -567,6 +568,44 @@ bool server_sent_anthropic_event(httplib::DataSink& sink, const json& data) {
     }
 
     return true;
+}
+
+bool server_sent_binary_chunk(httplib::DataSink& sink, uint8_t chunk_type, const std::vector<uint32_t>& token_ids, const std::string& text_delta) {
+    // Binary format: [version:1][type:1][token_count:uint16 LE][tokens...:uint32*count][text_len:uint16 LE][text_bytes...]
+    std::vector<uint8_t> buf;
+
+    // Version byte (always 1 for now)
+    buf.push_back(1);
+    buf.push_back(chunk_type);
+
+    // Token count as uint16 little-endian
+    if (token_ids.size() > 65535) {
+        return false; // Too many tokens for single chunk
+    }
+    uint16_t count = static_cast<uint16_t>(token_ids.size());
+    buf.push_back(count & 0xFF);
+    buf.push_back((count >> 8) & 0xFF);
+
+    // Token IDs as uint32 little-endian
+    for (uint32_t tok : token_ids) {
+        buf.push_back(tok & 0xFF);
+        buf.push_back((tok >> 8) & 0xFF);
+        buf.push_back((tok >> 16) & 0xFF);
+        buf.push_back((tok >> 24) & 0xFF);
+    }
+
+    // Text delta length as uint16 little-endian
+    if (text_delta.size() > 65535) {
+        return false; // Text too long for single chunk
+    }
+    uint16_t text_len = static_cast<uint16_t>(text_delta.size());
+    buf.push_back(text_len & 0xFF);
+    buf.push_back((text_len >> 8) & 0xFF);
+
+    // Text delta bytes
+    buf.insert(buf.end(), text_delta.begin(), text_delta.end());
+
+    return sink.write(reinterpret_cast<const char*>(buf.data()), buf.size());
 }
 
 //
@@ -1979,4 +2018,135 @@ bool prompt_cache_equal(llama_context* ctx, const server_tokens& cache_tokens,
 
 std::string safe_json_to_str(const json& data) {
     return data.dump(-1, ' ', false, json::error_handler_t::replace);
+}
+
+// --- Binary protocol v0.2 config override application ---
+
+bool apply_config_overrides(std::map<uint8_t, uint32_t>& uint_configs,
+                            std::map<uint8_t, float>& float_configs,
+                            common_params_sampling& sparams,
+                            struct slot_params& slot_params,
+                            std::string& out_error_msg) {
+    // Apply uint32 config overrides.
+    for (const auto& [type_id, value] : uint_configs) {
+        switch (static_cast<BinaryConfigType>(type_id)) {
+            case CFG_MAX_TOKENS:
+            case CFG_N_PREDICT:
+                slot_params.n_predict = static_cast<int32_t>(value);
+                break;
+
+            case CFG_SEED:
+                sparams.seed = value;
+                break;
+
+            case CFG_TOP_K:
+                if (value > 0 && value <= UINT8_MAX) {
+                    sparams.top_k = static_cast<int32_t>(value);
+                } else {
+                    out_error_msg = "CFG_TOP_K must be between 1 and 255";
+                    return false;
+                }
+                break;
+
+            case CFG_NUMA:
+                // NUMA policy is set at startup, not runtime. Skip for now.
+                break;
+
+            case CFG_N_PROBS:
+                if (value > 0 && value <= UINT8_MAX) {
+                    sparams.n_probs = static_cast<int32_t>(value);
+                } else {
+                    out_error_msg = "CFG_N_PROBS must be between 1 and 255";
+                    return false;
+                }
+                break;
+
+            default:
+                out_error_msg = "Unknown uint32 config type: 0x" + std::to_string(type_id);
+                return false;
+        }
+    }
+
+    // Apply float32 config overrides.
+    for (const auto& [type_id, value] : float_configs) {
+        switch (static_cast<BinaryConfigType>(type_id)) {
+            case CFG_TEMPERATURE:
+                sparams.temp = value;
+                break;
+
+            case CFG_TOP_P:
+                if (value >= 0.0f && value <= 1.0f) {
+                    sparams.top_p = value;
+                } else {
+                    out_error_msg = "CFG_TOP_P must be between 0 and 1";
+                    return false;
+                }
+                break;
+
+            case CFG_TFS_Z:
+                if (value >= 0.0f && value <= 1.0f) {
+                    sparams.tfs_z = value;
+                } else {
+                    out_error_msg = "CFG_TFS_Z must be between 0 and 1";
+                    return false;
+                }
+                break;
+
+            case CFG_TYPICAL_P:
+                if (value >= 0.0f && value <= 1.0f) {
+                    sparams.typical_p = value;
+                } else {
+                    out_error_msg = "CFG_TYPICAL_P must be between 0 and 1";
+                    return false;
+                }
+                break;
+
+            case CFG_REPEAT_PENALTY:
+                if (value >= 0.0f) {
+                    sparams.penalty_repeat = value;
+                } else {
+                    out_error_msg = "CFG_REPEAT_PENALTY must be non-negative";
+                    return false;
+                }
+                break;
+
+            case CFG_FREQUENCY_PENALTY:
+                if (value >= -2.0f && value <= 2.0f) {
+                    sparams.penalty_freq = value;
+                } else {
+                    out_error_msg = "CFG_FREQUENCY_PENALTY must be between -2 and 2";
+                    return false;
+                }
+                break;
+
+            case CFG_PRESENCE_PENALTY:
+                if (value >= -2.0f && value <= 2.0f) {
+                    sparams.penalty_present = value;
+                } else {
+                    out_error_msg = "CFG_PRESENCE_PENALTY must be between -2 and 2";
+                    return false;
+                }
+                break;
+
+            default:
+                out_error_msg = "Unknown float config type: 0x" + std::to_string(type_id);
+                return false;
+        }
+    }
+
+    // NaN normalization — if any float is NaN, replace with default.
+    auto normalize_nan = [&](float& val, float default_val) {
+        if (std::isnan(val)) {
+            val = default_val;
+        }
+    };
+    normalize_nan(sparams.temp, 0.80f);
+    normalize_nan(sparams.top_p, 0.95f);
+    normalize_nan(sparams.tfs_z, 1.00f);
+    normalize_nan(sparams.typical_p, 1.00f);
+    normalize_nan(sparams.penalty_repeat, 1.00f);
+    normalize_nan(sparams.penalty_freq, 0.00f);
+    normalize_nan(sparams.penalty_present, 0.00f);
+
+    return true;
 }

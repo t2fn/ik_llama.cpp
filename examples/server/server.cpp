@@ -11,8 +11,9 @@
 #include "sampling.h"
 #include "llama.h"
 #include "llama-vocab.h"
+#include <execinfo.h>  // for backtrace()
 #include <fstream>
-       
+
 
 // mime type for sending response
 #define MIMETYPE_JSON "application/json; charset=utf-8"
@@ -350,14 +351,14 @@ struct server_response_reader {
             if (result == nullptr) {
                 // timeout, check stop condition
                 if (should_stop()) {
-                    SRV_DBG("%s", "stopping wait for next result due to should_stop condition\n");
+                    LOG_INF("%s", "stopping wait for next result due to should_stop condition\n");
                     return nullptr;
                 }
             }
             else {
                 if (result->is_error()) {
                     stop(); // cancel remaining tasks
-                    SRV_DBG("%s", "received error result, stopping further processing\n");
+                    LOG_INF("%s", "received error result, stopping further processing\n");
                     return result;
                 }
                 if (result->is_stop()) {
@@ -398,6 +399,8 @@ struct server_response_reader {
     }
 
     void stop() {
+        fprintf(stderr, "DEBUG: server_response_reader::stop() called\n");
+
         ctx_server.queue_results.remove_waiting_task_ids(id_tasks);
         if (has_next() && !cancelled) {
             // if tasks is not finished yet, cancel them
@@ -415,7 +418,7 @@ struct server_response_reader {
             ctx_server.queue_tasks.post(std::move(cancel_tasks), true);
         }
         else {
-            SRV_DBG("%s", "all tasks already finished, no need to cancel\n");
+            LOG_INF("%s", "all tasks already finished, no need to cancel\n");
         }
     }
 };
@@ -515,6 +518,11 @@ int main(int argc, char ** argv) {
     std::atomic<server_state> state{SERVER_STATE_LOADING_MODEL};
 
     svr->set_default_headers({{"Server", "ik_llama.cpp"}});
+
+    // Enable TCP_NODELAY for immediate packet delivery — critical for low-latency
+    // streaming of binary chunks from generation. Disables Nagle's algorithm so each
+    // send() call becomes an immediate TCP packet without waiting for coalescing.
+    svr->set_tcp_nodelay(true);
 
     svr->set_logger(log_server_request);
 
@@ -1279,6 +1287,608 @@ int main(int argc, char ** argv) {
             OAICOMPAT_TYPE_NONE);
     };
 
+    // Binary token input handler - v0.2 self-describing wire format.
+    // Wire format: [config_chunks...][request_chunk] where each chunk is [type:u8][flags:u8]
+    // Config chunks are CFG_MAX_TOKENS..CFG_PRESENCE_PENALTY (0x10-0x86), followed by request type 0x01/0x02.
+    // Request flags byte: bits[1:0]=count_enc, bits[3:2]=token_enc, bits[5:4]=prob_enc (off/u8/u16/u24).
+    // Reserved bits [7:6] MUST be zero — non-zero terminates session with ERR_SESSION_TERMINATED.
+    const auto handle_raw_tokens = [&ctx_server, &params](const httplib::Request & req, httplib::Response & res) {
+        // Validate Content-Type for binary input (v0.2 accepts both legacy and new types).
+        std::string ct = req.get_header_value("Content-Type");
+        if (ct.find("application/octet-stream") == std::string::npos &&
+            ct.find("application/vnd.ik-llama.tokens") == std::string::npos) {
+            res_err(res, format_error_response(
+                "Binary token endpoint requires Content-Type: application/octet-stream or application/vnd.ik-llama.tokens.v2+binary",
+                ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        // v0.2 minimum: at least 2 bytes (type + flags for the request chunk).
+        if (req.body.size() < 2) {
+            res_err(res, format_error_response("Request body too small for binary tokens", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        const uint8_t* data = reinterpret_cast<const uint8_t*>(req.body.data());
+        size_t pos = 0;
+
+        // --- Parse config override chunks (types 0x10-0x86) before the request chunk. ---
+        std::map<uint8_t, uint32_t> uint_configs;
+        std::map<uint8_t, float>     float_configs;
+        bool saw_request = false;
+
+        while (pos + 1 < req.body.size()) {
+            uint8_t chunk_type = data[pos];
+            if (chunk_type == BINARY_CHUNK_REQUEST || chunk_type == BINARY_CHUNK_THINKING_REQUEST) {
+                saw_request = true;
+                break;  // End of config chunks — request starts at `pos`.
+            }
+
+            // Check for error / finished / noop — these terminate parsing.
+            if (chunk_type == BINARY_CHUNK_ERROR || chunk_type == BINARY_CHUNK_FINISHED ||
+                chunk_type == BINARY_CHUNK_NOOP_PING) {
+                break;
+            }
+
+            // Config chunks: uint32 configs are 0x10-0x15 (including CFG_N_PROBS), float configs are 0x80-0x86.
+            bool is_float_cfg = (chunk_type >= CFG_TEMPERATURE && chunk_type <= CFG_PRESENCE_PENALTY);
+            if (!is_float_cfg && !(chunk_type >= CFG_MAX_TOKENS && chunk_type <= CFG_N_PROBS)) {
+                // Unknown chunk type before request — treat as end of config section.
+                break;
+            }
+
+            if (pos + 2 > req.body.size()) break;  // Need at least type+flags.
+            uint8_t cfg_flags = data[pos + 1];
+
+            // Validate reserved bits in config chunk flags.
+            if (cfg_flags & BINARY_RESERVED_BITS) {
+                std::string err_msg = "Reserved flag bits set in config chunk 0x" + format_hex(chunk_type);
+                res_err(res, format_error_response(err_msg, ERROR_TYPE_INVALID_REQUEST));
+                return;
+            }
+
+            pos += 2;  // consume type + flags.
+
+            if (is_float_cfg) {
+                if (pos + 4 > req.body.size()) break;
+                uint32_t fbits = (uint32_t)data[pos] | ((uint32_t)data[pos+1] << 8) |
+                                 ((uint32_t)data[pos+2] << 16) | ((uint32_t)data[pos+3] << 24);
+                float val;
+                memcpy(&val, &fbits, sizeof(val));
+                float_configs[chunk_type] = val;
+            } else {
+                if (pos + 4 > req.body.size()) break;
+                uint32_t uval = (uint32_t)data[pos] | ((uint32_t)data[pos+1] << 8) |
+                                ((uint32_t)data[pos+2] << 16) | ((uint32_t)data[pos+3] << 24);
+                uint_configs[chunk_type] = uval;
+            }
+            pos += 4;  // consume value bytes.
+        }
+
+        if (!saw_request || pos + 2 > req.body.size()) {
+            res_err(res, format_error_response("No request chunk found in binary token payload", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        uint8_t req_type = data[pos];
+        uint8_t flags    = data[pos + 1];
+        pos += 2;
+
+        // --- Validate reserved bits (bits[7:6]) — non-zero terminates session. ---
+        if (flags & BINARY_RESERVED_BITS) {
+            LOG_ERR("Reserved flag bits set in request: 0x%02X", flags);
+            std::string err_msg = "Reserved flag bits set: 0x" + format_hex(flags) +
+                                  " — session terminated.";
+            res_err(res, format_error_response(err_msg, ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        // --- Auto-detect count encoding width. ---
+        uint8_t count_enc = (uint8_t)(flags & BINARY_COUNT_ENCODING_MASK);
+        int count_bytes = encoding_width_to_bytes(count_enc);
+        if (count_bytes <= 0 || pos + count_bytes > req.body.size()) {
+            res_err(res, format_error_response("Invalid count encoding in request flags", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        uint64_t token_count = read_variable_uint_le(data + pos, count_bytes);
+        pos += count_bytes;
+
+        if (token_count == 0) {
+            res_err(res, format_error_response("Token count must be > 0", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+        LOG_INF("v0.2 binary request: type=%d flags=0x%02X count=%llu count_enc=%d token_enc=%d prob_enc=%d",
+                req_type, (unsigned)flags, (unsigned long long)token_count,
+                (int)(count_enc & 0x03), (int)((flags >> 2) & 0x03), (int)((flags >> 4) & 0x03));
+
+        // --- Auto-detect token encoding width. ---
+        uint8_t token_enc = (uint8_t)((flags >> 2) & 0x03);
+        int token_bytes = encoding_width_to_bytes(token_enc);
+        if (token_bytes <= 0 || pos + (size_t)token_count * token_bytes > req.body.size()) {
+            res_err(res, format_error_response("Truncated token data in v0.2 request", ERROR_TYPE_INVALID_REQUEST));
+            return;
+        }
+
+        // --- Read tokens using auto-detected width. ---
+        llama_tokens raw_tokens((int)token_count);
+        uint32_t max_tok = 0;
+        for (uint64_t i = 0; i < token_count; ++i) {
+            uint32_t tid = static_cast<uint32_t>(read_variable_uint_le(data + pos, token_bytes));
+            pos += token_bytes;
+
+            if (tid > max_tok) max_tok = tid;
+
+            // Validate token ID is within vocabulary range.
+            if (tid >= llama_n_vocab(llama_get_model(ctx_server.ctx))) {
+                res_err(res, format_error_response(
+                    "Token ID exceeds model vocabulary size: " + std::to_string(tid),
+                    ERROR_TYPE_INVALID_REQUEST));
+                return;
+            }
+            raw_tokens[i] = static_cast<llama_token>(tid);
+        }
+
+        // --- Apply config overrides if any were sent. ---
+        bool has_configs = !uint_configs.empty() || !float_configs.empty();
+        std::string apply_err;
+        if (has_configs) {
+            struct slot_params sp{};
+            sp.n_predict = params.n_predict;  // start from server default.
+            common_params_sampling sparams{};
+            sparams.top_k = params.sparams.top_k;
+            sparams.temp = params.sparams.temp;
+            sparams.top_p = params.sparams.top_p;
+            sparams.tfs_z = params.sparams.tfs_z;
+            sparams.typical_p = params.sparams.typical_p;
+            sparams.penalty_repeat = params.sparams.penalty_repeat;
+            sparams.penalty_freq = params.sparams.penalty_freq;
+            sparams.penalty_present = params.sparams.penalty_present;
+
+            if (!apply_config_overrides(uint_configs, float_configs, sparams, sp, apply_err)) {
+                res_err(res, format_error_response("Config override error: " + apply_err, ERROR_TYPE_INVALID_REQUEST));
+                return;
+            }
+            // Use overridden values for generation.
+            params.n_predict = sp.n_predict;
+            params.sparams.temp      = sparams.temp;
+            params.sparams.top_p     = sparams.top_p;
+            params.sparams.tfs_z     = sparams.tfs_z;
+            params.sparams.typical_p = sparams.typical_p;
+            params.sparams.penalty_repeat  = sparams.penalty_repeat;
+            params.sparams.penalty_freq    = sparams.penalty_freq;
+            params.sparams.penalty_present = sparams.penalty_present;
+        }
+
+        // --- Detect probability resolution from flags bits[5:4]. ---
+        uint8_t prob_enc = (flags >> 4) & 0x03;
+        bool has_probs = (prob_enc != 0);
+        int prob_bytes = prob_to_pair_bytes(prob_enc);
+
+        LOG_INF("v0.2 binary request complete: %llu tokens, config_overrides=%d, probs=%s (%d bytes/pair)",
+                (unsigned long long)token_count, has_configs ? 1 : 0,
+                has_probs ? "yes" : "no", prob_bytes);
+
+        // Check if client wants binary streaming output.
+        bool use_binary_stream = false;
+        std::string accept_header = req.get_header_value("Accept");
+        LOG_INF("Binary detection: Accept header = '%s'", accept_header.c_str());
+        if (accept_header.find("application/vnd.ik-llama.binary+stream") != std::string::npos) {
+            use_binary_stream = true;
+            LOG_INF("Binary streaming: enabled");
+        }
+
+        try {
+            std::vector<server_task> tasks;
+            tasks.reserve(1);
+
+            server_task task(SERVER_TASK_TYPE_COMPLETION);
+            task.id = ctx_server.queue_tasks.get_new_id();
+            task.index = 0;
+
+            // Build tokens directly from raw data (no llama_tokenize call).
+            task.tokens = server_tokens(raw_tokens, false);
+
+            // slot_params has sensible defaults (stream=true, cache_prompt=true).
+            // n_predict was already overridden by config overrides above if any were sent.
+            // If not set (default -1), use a reasonable default to trigger generation.
+            int32_t effective_n_predict = params.n_predict;
+            if (effective_n_predict < 0) {
+                effective_n_predict = 64;  // Default: generate up to 64 tokens
+            }
+            task.params.n_predict = effective_n_predict;
+            task.params.n_probs = 1; // Enable token probabilities for binary streaming (so partial results include probs_output).
+
+            const std::string fallback_model_name = get_model_name(ctx_server.params_base.model);
+            task.data["model"] = fallback_model_name;
+            task.data["stream"] = true;  // Binary endpoint streams partial results
+
+            // Enable thinking mode for raw token input by configuring chat_parser_params.
+            bool enable_thinking = (req_type == BINARY_CHUNK_THINKING_REQUEST);
+            if (enable_thinking) {
+                task.params.chat_parser_params.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
+                task.params.think_tokens.begin = "<think>";
+                task.params.think_tokens.end = "</think>";
+                task.params.think_tokens.exclude = false;  // Include thinking tokens in output.
+            }
+
+            tasks.push_back(std::move(task));
+
+            // Post task and wait for results (reusing server_response_reader).
+            // NOTE: rd->post_tasks() is called INSIDE the inference thread below, not here.
+            // This allows handle_raw_tokens to return immediately after registering the chunked
+            // content provider, so httplib can write response headers while inference runs in parallel.
+            // rd must be a shared_ptr since both the handler and inference thread reference it.
+            auto rd = std::make_shared<server_response_reader>(ctx_server);
+
+            if (!use_binary_stream) {
+                // Original non-streaming JSON path — unchanged from v0.1 behavior.
+                auto all_results = rd->wait_for_all(req.is_connection_closed);
+                if (all_results.is_terminated) return;
+                if (all_results.error) {
+                    res_err(res, format_error_response(all_results.error->to_json(), ERROR_TYPE_INVALID_REQUEST));
+                    return;
+                }
+
+                json arr = json::array();
+                for (auto& r : all_results.results) {
+                    GGML_ASSERT(dynamic_cast<server_task_result_cmpl_final*>(r.get()) != nullptr);
+                    arr.push_back(r->to_json());
+                }
+                res_ok(res, arr[0]);  // Single response
+            } else {
+                // v0.2 binary streaming path — use chunked content provider for incremental delivery.
+                // Each StreamChunk is flushed immediately as it's generated, rather than buffered
+                // and sent all at once at the end. This enables true low-latency streaming from
+                // ik-llama to go-ikollama-server with no aggregation logic on this side.
+                LOG_INF("v0.2 Binary streaming: entering chunked provider path, res.status=%d before", res.status);
+
+                // Heap-allocate shared state so it persists beyond handle_raw_tokens scope.
+                // The inference thread (detached) and chunked_provider callback both access this.
+                struct StreamingState {
+                    std::atomic<bool> generation_complete{false};
+                    std::atomic<bool> client_disconnected{false};
+                    bool config_reply_sent = false;
+
+                    std::mutex chunks_mutex;
+                    std::condition_variable chunks_cv;
+                    std::vector<std::vector<uint8_t>> pending_chunks;
+
+                    const std::chrono::steady_clock::time_point stream_start = std::chrono::steady_clock::now();
+
+                    long log_ts() const {
+                        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - stream_start).count();
+                    }
+                };
+                auto state = std::make_shared<StreamingState>();
+
+                // --- Register chunked content provider BEFORE inference starts. ---
+                // This is critical: httplib can only invoke the provider callback AFTER handle_raw_tokens
+                // returns (so it can write response headers first). We must register the provider NOW,
+                // then run post_tasks + rd->next() on a separate thread so handle_raw_tokens can return
+                // immediately. The provider callback blocks on chunks_cv.wait() until inference pushes chunks.
+                // Capture state by VALUE so refcount stays >=1 even after handle_raw_tokens returns.
+                auto chunked_provider = [&, state](size_t /*offset*/, httplib::DataSink &sink) -> bool {
+                    LOG_INF("v0.2:[provider@%lums] provider callback invoked, checking queue", state->log_ts());
+
+                    // Block until: (1) a chunk is available, OR (2) generation disconnected/completed AND queue drained.
+                    std::unique_lock<std::mutex> lock(state->chunks_mutex);
+
+                    auto should_stop = [&]{
+                        // Allow draining remaining chunks even after disconnect.
+                        if (!state->pending_chunks.empty()) return false;
+                        if (state->client_disconnected.load()) return true;
+                        if (state->generation_complete.load()) return true;
+                        return false;
+                    };
+
+                    LOG_INF("v0.2:[provider@%lums] provider entering CV wait, pending_chunks.size()=%zu", state->log_ts(), state->pending_chunks.size());
+                    state->chunks_cv.wait(lock, [&]{ return !state->pending_chunks.empty() || should_stop(); });
+                    LOG_INF("v0.2:[provider@%lums] provider woken from CV wait, pending_chunks.size()=%zu gen_complete=%d client_disc=%d", state->log_ts(), state->pending_chunks.size(), state->generation_complete.load(), state->client_disconnected.load());
+
+                    // If client disconnected AND queue is empty, stop sending.
+                    if (state->client_disconnected.load() && state->pending_chunks.empty()) {
+                        LOG_INF("v0.2:[provider@%lums] client disconnected + queue drained -> stopping", state->log_ts());
+                        sink.done();  // Signal end of streaming to httplib.
+                        return false;
+                    }
+
+                    if (state->pending_chunks.empty()) {
+                        // Generation complete and no more chunks — end the stream normally.
+                        LOG_INF("v0.2:[provider@%lums] generation_complete + empty queue -> returning false", state->log_ts());
+                        sink.done();  // Signal end of streaming to httplib.
+                        return false;
+                    }
+
+                    auto& chunk = state->pending_chunks.front();
+                    bool wrote = sink.write(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+                    state->pending_chunks.erase(state->pending_chunks.begin());
+                    LOG_INF("v0.2:[provider@%lums] wrote %zu bytes to socket (queue depth now %zu)", state->log_ts(), chunk.size(), state->pending_chunks.size());
+                    return wrote;  // Return true if write succeeded, false otherwise.
+                };
+
+                auto on_complete = [&](bool success) {
+                    LOG_INF("v0.2: chunked content provider completed (success=%d)", success);
+                };
+                res.set_chunked_content_provider("application/octet-stream", chunked_provider, on_complete);
+                LOG_INF("v0.2: set_chunked_content_provider called, is_chunked=%d content_provider_=%p",
+                        (int)res.is_chunked_content_provider_, res.content_provider_ ? (void*)1 : (void*)0);
+
+                // Verify the response was set up correctly.
+                LOG_INF("v0.2: response headers after set_chunked_content_provider:");
+                for (auto& [key, val] : res.headers) {
+                    LOG_INF("  %s: %s", key.c_str(), val.c_str());
+                }
+
+                // --- Send ConfigReply chunk to pending_chunks BEFORE starting inference thread. ---
+                if (has_configs) {
+                    std::map<uint8_t, uint32_t> echo_uint;
+                    std::map<uint8_t, float>     echo_float;
+
+                    for (auto& [k, v] : uint_configs) echo_uint[k] = v;
+                    for (auto& [k, v] : float_configs) echo_float[k] = v;
+
+                    // Re-apply to get normalized values.
+                    struct slot_params sp2{};
+                    sp2.n_predict = params.n_predict;
+                    common_params_sampling sparams2{};
+                    sparams2.temp = params.sparams.temp;
+                    sparams2.top_p = params.sparams.top_p;
+                    sparams2.tfs_z = params.sparams.tfs_z;
+                    sparams2.typical_p = params.sparams.typical_p;
+                    sparams2.penalty_repeat = params.sparams.penalty_repeat;
+                    sparams2.penalty_freq = params.sparams.penalty_freq;
+                    sparams2.penalty_present = params.sparams.penalty_present;
+
+                    std::string dummy_err;
+                    apply_config_overrides(echo_uint, echo_float, sparams2, sp2, dummy_err);
+
+                    // Build ConfigReply chunk: [0x03][flags=0][count:u8=uint_count+float_count][configs...]
+                    uint8_t reply_flags = 0x00;  // no encoding info in config reply.
+                    std::vector<uint8_t> cfg_buf;
+                    int total_cfgs = (int)echo_uint.size() + (int)echo_float.size();
+
+                    // Write type + flags header.
+                    cfg_buf.push_back(BINARY_CHUNK_CONFIG_REPLY);
+                    cfg_buf.push_back(reply_flags);
+
+                    // Count of config entries as u8 (reasonable for config count).
+                    if (total_cfgs > 255) total_cfgs = 255;
+                    cfg_buf.push_back((uint8_t)total_cfgs);
+
+                    for (auto& [k, v] : echo_uint) {
+                        uint8_t type_byte = k;
+                        cfg_buf.push_back(type_byte);
+                        uint32_t ule[4];
+                        ule[0] = v & 0xFF; ule[1] = (v >> 8) & 0xFF;
+                        ule[2] = (v >> 16) & 0xFF; ule[3] = (v >> 24) & 0xFF;
+                        cfg_buf.insert(cfg_buf.end(), ule, ule + 4);
+                    }
+                    for (auto& [k, v] : echo_float) {
+                        uint8_t type_byte = k;
+                        cfg_buf.push_back(type_byte);
+                        uint32_t fbits;
+                        memcpy(&fbits, &v, sizeof(fbits));
+                        cfg_buf.push_back(fbits & 0xFF);
+                        cfg_buf.push_back((fbits >> 8) & 0xFF);
+                        cfg_buf.push_back((fbits >> 16) & 0xFF);
+                        cfg_buf.push_back((fbits >> 24) & 0xFF);
+                    }
+
+                    {
+                        std::lock_guard<std::mutex> lock(state->chunks_mutex);
+                        state->pending_chunks.push_back(std::move(cfg_buf));
+                    }
+                    state->chunks_cv.notify_one();  // wake provider — it's blocked waiting for data.
+                    state->config_reply_sent = true;
+                    LOG_INF("v0.2:[gen@%lums] ConfigReply pushed (%zu bytes, total_cfgs=%d)", state->log_ts(), cfg_buf.size(), total_cfgs);
+                }
+
+                // --- Critical fix: post_tasks synchronously, then run polling loop on separate thread. ---
+                // The deadlock was caused by handle_raw_tokens blocking in rd->next() polling for up to ~68s,
+                // preventing cpp-httplib from writing response headers (which only happens AFTER the handler returns).
+                //
+                // Fix: Call post_tasks() synchronously here (it returns quickly — actual inference runs on
+                // server's update_slots thread). Then launch rd->next() polling on a SEPARATE thread so
+                // handle_raw_tokens can return immediately. httplib writes headers, invokes the chunked
+                // content provider callback in parallel with generation running on the background thread.
+                //
+                // CRITICAL: Capture rd by VALUE in the lambda (not reference) so it stays alive until the
+                // detached thread completes. If captured by reference, rd would be destroyed when handle_raw_tokens
+                // returns, calling stop() and removing all waiting tasks before inference even starts!
+                LOG_INF("v0.2 binary: calling post_tasks synchronously to start inference");
+                rd->post_tasks(std::move(tasks));
+
+                // Launch polling loop on a separate thread so handle_raw_tokens can return immediately.
+                // The chunked_provider callback blocks on chunks_cv.wait() until inference pushes chunks,
+                // which happens in parallel on this background thread.
+                // Move rd into the lambda to keep it alive until thread completes.
+                // This prevents stop() from being called when handle_raw_tokens returns and destroys local rd.
+                // Capture state by VALUE so refcount stays >=1 even after handle_raw_tokens returns.
+                auto inference_thread = std::thread([&, rd = std::move(rd), state]( ) {
+                    LOG_INF("v0.2: polling loop started on separate thread");
+
+                    auto should_stop = []() -> bool { return false; };
+                    int poll_count = 0;
+                    const int max_polls = 1000; // Safety limit to prevent infinite loops
+
+                    while (poll_count < max_polls) {
+                        auto result = rd->next(should_stop);
+                        if (!result) {
+                            LOG_INF("v0.2: rd->next() returned nullptr after %d polls", poll_count);
+                            break;
+                        }
+
+                        poll_count++;
+                        bool is_partial = dynamic_cast<server_task_result_cmpl_partial*>(result.get()) != nullptr;
+                        bool is_final = dynamic_cast<server_task_result_cmpl_final*>(result.get()) != nullptr;
+
+                        if (result->is_stop()) {
+                            LOG_INF("v0.2: received stop result, breaking after %d polls", poll_count);
+                            break;
+                        }
+                        LOG_INF("v0.2 binary: received result #%d", poll_count);
+
+                        if (is_partial) {
+                            auto* partial = dynamic_cast<server_task_result_cmpl_partial*>(result.get());
+
+                            // Collect tokens and probabilities.
+                            std::vector<uint32_t> token_ids;
+                            std::vector<double> probs;
+                            for (const auto& prob : partial->probs_output) {
+                                token_ids.push_back(prob.tok);
+                                if (has_probs && prob.prob >= 0.0) {
+                                    probs.push_back(prob.prob);
+                                }
+                            }
+
+                            // Determine chunk type: both thinking and text use 0x04, differentiated by context.
+                            uint8_t chunk_type = BINARY_CHUNK_TEXT_REPLY;
+                            bool has_reasoning = false;
+                            if (!partial->oaicompat_msg_diffs.empty()) {
+                                for (const auto& diff : partial->oaicompat_msg_diffs) {
+                                    if (!diff.reasoning_content_delta.empty()) {
+                                        has_reasoning = true;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Get text delta.
+                            std::string text_delta = partial->content;
+                            if (!partial->oaicompat_msg_diffs.empty()) {
+                                for (const auto& diff : partial->oaicompat_msg_diffs) {
+                                    if (!diff.content_delta.empty()) {
+                                        text_delta = diff.content_delta;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            // Build v0.2 chunk: [type][flags][count:auto][tokens:auto*count][probs?][text_len:u16][text]
+                            std::vector<uint8_t> chunk_buf;
+
+                            // Type byte (0x04 for both thinking and text reply).
+                            chunk_buf.push_back(chunk_type);
+
+                            // Flags byte with auto-detected encodings.
+                            uint8_t count_enc_val = auto_detect_count_encoding(token_ids.size());
+                            uint8_t token_enc_val = auto_detect_token_encoding(token_ids);
+                            uint8_t prob_enc_val = has_probs ? (uint8_t)(prob_bytes == 1 ? 1 : prob_bytes == 2 ? 2 : 3) : 0;
+                            uint8_t reply_flags = ((count_enc_val & 0x03)) |
+                                                  ((token_enc_val & 0x03) << 2) |
+                                                  ((prob_enc_val & 0x03) << 4);
+                            chunk_buf.push_back(reply_flags);
+
+                            // Count field (auto-width).
+                            int cb = encoding_width_to_bytes(count_enc_val);
+                            write_variable_uint_le_vec(chunk_buf, token_ids.size(), cb);
+
+                            // Token IDs (auto-width).
+                            int tb = encoding_width_to_bytes(token_enc_val);
+                            for (uint32_t tok : token_ids) {
+                                write_variable_uint_le_vec(chunk_buf, static_cast<uint64_t>(tok), tb);
+                            }
+
+                            // Probability pairs if requested.
+                            if (has_probs && !probs.empty()) {
+                                double scale = prob_to_scale(prob_bytes);
+                                for (double p : probs) {
+                                    uint64_t raw = static_cast<uint64_t>(std::min(p, 1.0) * scale);
+                                    write_variable_uint_le_vec(chunk_buf, raw, prob_bytes);
+                                }
+                            }
+
+                            // Text delta: u16 length + UTF-8 bytes.
+                            uint16_t text_len = static_cast<uint16_t>(text_delta.size());
+                            chunk_buf.push_back(text_len & 0xFF);
+                            chunk_buf.push_back((text_len >> 8) & 0xFF);
+                            if (!text_delta.empty()) {
+                                chunk_buf.insert(chunk_buf.end(), text_delta.begin(), text_delta.end());
+                            }
+
+                            // Push to pending chunks for incremental streaming.
+                            {
+                                std::lock_guard<std::mutex> lock(state->chunks_mutex);
+                                state->pending_chunks.push_back(std::move(chunk_buf));
+                            }
+                            state->chunks_cv.notify_one();  // wake provider immediately.
+
+                            LOG_INF("v0.2:[gen@%lums] sent %s chunk: %zu tokens, %zu bytes text (queue depth now %zu)",
+                                    state->log_ts(), has_reasoning ? "thinking" : "text", token_ids.size(), text_delta.size(), state->pending_chunks.size());
+
+                        } else if (is_final) {
+                            auto* final_res = dynamic_cast<server_task_result_cmpl_final*>(result.get());
+
+                            // Build Finished chunk: [0x05][flags=0] + stop_reason(u8) + predicted(u16 LE) + evaluated(u16 LE) + text_len(u16 LE) + text.
+                            std::vector<uint8_t> finished_buf;
+                            finished_buf.push_back(BINARY_CHUNK_FINISHED);
+                            finished_buf.push_back(0x00);  // flags = 0 for finished.
+
+                            uint8_t stop_reason = 0x00;  // EndTurn default (exact reason not stored on final result).
+                            finished_buf.push_back(stop_reason);
+
+                            // Predicted count as u16 LE.
+                            uint16_t pred_count = static_cast<uint16_t>(final_res->n_decoded);
+                            finished_buf.push_back(pred_count & 0xFF);
+                            finished_buf.push_back((pred_count >> 8) & 0xFF);
+
+                            // Evaluated count as u16 LE.
+                            uint16_t eval_count = static_cast<uint16_t>(final_res->n_prompt_tokens);
+                            finished_buf.push_back(eval_count & 0xFF);
+                            finished_buf.push_back((eval_count >> 8) & 0xFF);
+
+                            // Text content: u16 length + UTF-8 bytes.
+                            uint16_t text_len = static_cast<uint16_t>(final_res->content.size());
+                            finished_buf.push_back(text_len & 0xFF);
+                            finished_buf.push_back((text_len >> 8) & 0xFF);
+                            if (!final_res->content.empty()) {
+                                finished_buf.insert(finished_buf.end(), final_res->content.begin(), final_res->content.end());
+                            }
+
+                            // Push finished chunk to pending chunks and signal completion.
+                            {
+                                std::lock_guard<std::mutex> lock(state->chunks_mutex);
+                                state->pending_chunks.push_back(std::move(finished_buf));
+                            }
+                            state->generation_complete.store(true);
+                            state->chunks_cv.notify_one();  // wake provider — it will see empty queue + done flag and return false.
+
+                            LOG_INF("v0.2:[gen@%lums] Finished chunk pushed (%zu bytes, stop=%d pred=%d eval=%d)", state->log_ts(), finished_buf.size(), stop_reason, pred_count, eval_count);
+                        } else {
+                            LOG_INF("v0.2 binary streaming: unknown result type, skipping\n");
+                        }
+                    }
+
+                    // Generation loop exited (normal completion OR client disconnect).
+                    fprintf(stderr, "DEBUG POLLING_THREAD: polling thread exiting after %d polls\n", poll_count);
+                });
+
+                // Detach the inference thread — it will complete on its own and push all chunks.
+                // handle_raw_tokens returns immediately so httplib can write headers and invoke provider callback.
+                inference_thread.detach();
+            }
+        } catch (const std::exception& e) {
+            // For errors during task setup, use standard JSON error response.
+            if (!use_binary_stream) {
+                res_err(res, format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST));
+            } else {
+                // Write error chunk in v0.2 format: [0xFF][flags=0][code:u8][text_len:u16 LE][text].
+                std::vector<uint8_t> err_buf;
+                err_buf.push_back(BINARY_CHUNK_ERROR);
+                err_buf.push_back(0x00);  // flags.
+                err_buf.push_back(ERR_INTERNAL);  // error code.
+                uint16_t msg_len = static_cast<uint16_t>(strlen(e.what()));
+                err_buf.push_back(msg_len & 0xFF);
+                err_buf.push_back((msg_len >> 8) & 0xFF);
+                if (msg_len > 0) {
+                    err_buf.insert(err_buf.end(), e.what(), e.what() + msg_len);
+                }
+                res.set_content(reinterpret_cast<const char*>(err_buf.data()), err_buf.size(), "application/octet-stream");
+            }
+        }
+    };
+
     const auto handle_completions_oai = [&ctx_server, &handle_completions_impl](const httplib::Request& req, httplib::Response& res) {
         log_prompt(ctx_server.params_base, json::parse(req.body));
         auto body = json::parse(req.body);
@@ -1389,8 +1999,8 @@ int main(int argc, char ** argv) {
         std::vector<raw_buffer> files;
         log_prompt(ctx_server.params_base, json::parse(req.body));
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
-        SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        LOG_INF("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
+        LOG_INF("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
             body,
             ctx_server.chat_params,
@@ -1408,8 +2018,8 @@ int main(int argc, char ** argv) {
         std::vector<raw_buffer> files;
         log_prompt(ctx_server.params_base, json::parse(req.body));
         json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
-        SRV_DBG("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
-        SRV_DBG("converted request: %s\n", body.dump().c_str());
+        LOG_INF("%s\n", "Request converted: Anthropic -> OpenAI Chat Completions");
+        LOG_INF("converted request: %s\n", body.dump().c_str());
         json body_parsed = oaicompat_chat_params_parse(
             body,
             ctx_server.chat_params,
@@ -1524,7 +2134,7 @@ int main(int argc, char ** argv) {
         if (body.count("embd_normalize") != 0) {
             embd_normalize = body.at("embd_normalize");
             if (llama_pooling_type(ctx_server.ctx) == LLAMA_POOLING_TYPE_NONE) {
-                SRV_DBG("embd_normalize is not supported by pooling type %d, ignoring it\n", llama_pooling_type(ctx_server.ctx));
+                LOG_INF("embd_normalize is not supported by pooling type %d, ignoring it\n", llama_pooling_type(ctx_server.ctx));
             }
         }
 
@@ -2133,6 +2743,7 @@ int main(int argc, char ** argv) {
     svr->Post("/completion",          handle_completions); // legacy
     svr->Post("/completions", handle_completions); // legacy
     svr->Post("/v1/completions",     handle_completions_oai);
+    svr->Post("/api/raw_tokens",     handle_raw_tokens);  // Binary token input (no JSON parsing)
     svr->Post("/chat/completions",    handle_chat_completions);
     svr->Post("/v1/chat/completions", handle_chat_completions);
     svr->Post("/v1/responses",        handle_responses);

@@ -180,14 +180,13 @@ void server_response::add_waiting_tasks(const std::vector<server_task>& tasks) {
     std::unique_lock<std::mutex> lock(mutex_results);
 
     for (const auto& task : tasks) {
-        SRV_DBG("add task %d to waiting list. current waiting = %d (before add)\n", task.id, (int)waiting_task_ids.size());
+        fprintf(stderr, "DEBUG: add_waiting_tasks registering task id=%d\n", task.id);
         waiting_task_ids.insert(task.id);
     }
 }
 
 void server_response::remove_waiting_task_id(int id_task) {
-    //LOG_VERBOSE("remove waiting for task id", { {"id_task", id_task} });
-    QUE_DBG("remove waiting for task id, id = %d\n", id_task);
+    fprintf(stderr, "DEBUG: remove_waiting_task_id called for id=%d (waiting before: %zu)\n", id_task, waiting_task_ids.size());
     std::unique_lock<std::mutex> lock(mutex_results);
     waiting_task_ids.erase(id_task);
 }
@@ -219,8 +218,10 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
     while (true) {
         std::unique_lock<std::mutex> lock(mutex_results);
 
+        fprintf(stderr, "DEBUG recv_with_timeout: checking %zu results against %zu id_tasks\n", queue_results.size(), id_tasks.size());
         for (int i = 0; i < (int)queue_results.size(); i++) {
             if (id_tasks.find(queue_results[i]->id) != id_tasks.end()) {
+                fprintf(stderr, "DEBUG recv_with_timeout: matched result id=%d\n", queue_results[i]->id);
                 server_task_result_ptr res = std::move(queue_results[i]);
                 queue_results.erase(queue_results.begin() + i);
                 return res;
@@ -240,10 +241,11 @@ server_task_result_ptr server_response::recv_with_timeout(const std::unordered_s
     // should never reach here
 }
 void server_response::remove_waiting_task_ids(const std::unordered_set<int>& id_tasks) {
+    fprintf(stderr, "DEBUG: remove_waiting_task_ids called with %zu tasks\n", id_tasks.size());
     std::unique_lock<std::mutex> lock(mutex_results);
 
     for (const auto& id_task : id_tasks) {
-        SRV_DBG("remove task %d from waiting list. current waiting = %d (before remove)\n", id_task, (int)waiting_task_ids.size());
+        fprintf(stderr, "DEBUG: removing task id=%d from waiting list\n", id_task);
         waiting_task_ids.erase(id_task);
     }
 }
@@ -274,16 +276,21 @@ void server_response::send(server_task_result result) {
 
 // Send a new result to a waiting id_task
 void server_response::send(server_task_result_ptr&& result) {
-    SRV_DBG("sending result for task id = %d\n", result->id);
+    fprintf(stderr, "DEBUG: send() called with result id=%d, waiting_task_ids size=%zu\n",
+            result->id, waiting_task_ids.size());
 
     std::unique_lock<std::mutex> lock(mutex_results);
     for (const auto& id_task : waiting_task_ids) {
         if (result->id == id_task) {
-            SRV_DBG("task id = %d pushed to result queue\n", result->id);
-
+            fprintf(stderr, "DEBUG: matched task id=%d, pushing to queue\n", result->id);
             queue_results.emplace_back(std::move(result));
             condition_results.notify_all();
             return;
         }
     }
+    fprintf(stderr, "DEBUG: no matching waiting task for result id=%d (waiting tasks: ", result->id);
+    for (const auto& t : waiting_task_ids) {
+        fprintf(stderr, "%d ", t);
+    }
+    fprintf(stderr, ")\n");
 }

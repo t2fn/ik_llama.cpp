@@ -81,6 +81,11 @@ target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR})
 target_include_directories(${TARGET} PRIVATE ../mtmd)
 target_link_libraries(${TARGET} PRIVATE common mtmd cpp-httplib ${CMAKE_THREAD_LIBS_INIT})
 
+# Fix TLS linker symbol issue on RHEL/CentOS with static archives
+if (UNIX AND NOT APPLE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(${TARGET} PRIVATE "/usr/lib64/ld-linux-x86-64.so.2")
+endif()
+
 if (LLAMA_SERVER_SSL)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(${TARGET} PRIVATE OpenSSL::SSL OpenSSL::Crypto)

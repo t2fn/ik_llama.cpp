@@ -248,7 +248,7 @@ bool server_context::load_model(const gpt_params& params_) {
             LOG_ERROR("failed to load multimodal model, %s\n", mmproj_path.c_str());
             return false;
         }
-        LOG_INFO("loaded multimodal model, %s\n", mmproj_path.c_str());
+        fprintf(stderr, "DEBUG: loaded multimodal model, %s\n", mmproj_path.c_str());
 
         //if (params.n_cache_reuse) {
         //    params_base.n_cache_reuse = 0;
@@ -311,6 +311,7 @@ void server_context::init() {
         slot.mctx = mctx;
         slot.cache_tokens.has_mtmd = mctx != nullptr;
         slot.params.think_tokens = params_base.think_tokens;
+        slot.params.n_probs = params_base.sparams.n_probs; // propagate default n_probs to task-level param
         if (params_base.think_tokens.exclude) {
             SRV_WRN("Exclude reasoning tokens when selecting slot based on similarity: start: %s, end: %s\nuse `--reasoning-tokens none` to disable.\n", params_base.think_tokens.begin.c_str(), params_base.think_tokens.end.c_str() );
         }
@@ -344,6 +345,11 @@ void server_context::init() {
 
         slot.params.speculative = params_base.speculative;
         slot.sparams = params_base.sparams;
+
+        // Override sampling params from task-level slot_params (set per-request).
+        if (slot.params.n_probs > 0 && slot.sparams.n_probs < slot.params.n_probs) {
+            slot.sparams.n_probs = slot.params.n_probs;
+        }
         // try speculative decoding
         if (can_spec && requested_spec) {
             switch (common_speculative_try_init(params_base.speculative, slot.ctx, &slot.spec)) {
@@ -1147,6 +1153,10 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     slot.params.n_discard = json_value(data, "n_discard", defaults.n_discard);
     slot.sparams.seed = json_value(data, "seed", default_sparams.seed);
     slot.sparams.n_probs = json_value(data, "n_probs", default_sparams.n_probs);
+    // Override from task-level params (e.g. binary streaming sets n_probs=1 on the task struct directly).
+    if (task.params.n_probs > 0 && task.params.n_probs > slot.sparams.n_probs) {
+        slot.sparams.n_probs = task.params.n_probs;
+    }
     slot.sparams.min_keep = json_value(data, "min_keep", default_sparams.min_keep);
 
     slot.params.post_sampling_probs = json_value(data, "post_sampling_probs", defaults.post_sampling_probs);
@@ -1340,6 +1350,13 @@ bool server_context::launch_slot_with_task(server_slot& slot, server_task& task)
     // get prompt
     if (!task.infill) {
         slot.prompt_tokens = std::move(task.tokens);
+        slot.n_prompt_tokens = (int32_t)slot.prompt_tokens.size();
+
+        LOG_INFO("binary task: loaded tokens into slot", {
+            {"id_slot", slot.id},
+            {"id_task", slot.id_task},
+            {"n_tokens", (int)slot.prompt_tokens.size()}
+        });
 
         const auto & prompt = data.find("prompt");
         if (prompt != data.end()) {
@@ -2187,9 +2204,13 @@ bool server_context::process_token(completion_token_output& result, server_slot&
             result.text_to_send = "";
         }
 
+        fprintf(stderr, "DEBUG: sending partial response for slot %d: text='%s', tok=%d\n",
+            slot.id, result.text_to_send.c_str(), result.tok);
         slot.add_token_string(result);
         if (slot.params.stream) {
             send_partial_response(slot, result);
+        } else {
+            fprintf(stderr, "DEBUG: stream=false for slot %d, skipping partial response\n", slot.id);
         }
     }
 
@@ -2834,6 +2855,14 @@ void server_context::process_single_task(server_task&& task) {
             LOG_ERROR("error while launching slot", task.data);
             break;
         }
+
+        // Verify token count was set correctly after launch.
+        LOG_INFO("after launch: verifying n_prompt_tokens", {
+            {"n_prompt_tokens", (int)slot->n_prompt_tokens},
+            {"prompt_tokens_size", (int)slot->prompt_tokens.size()},
+            {"id_slot", slot->id},
+            {"id_task", task.id}
+        });
     } break;
     case SERVER_TASK_TYPE_CANCEL:
     {
@@ -3761,6 +3790,13 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
             if (slot.state == SLOT_STATE_IDLE && slot.command == SLOT_COMMAND_LOAD_PROMPT) {
                 auto& prompt_tokens = slot.prompt_tokens;
 
+                LOG_INFO("batch_pending_prompt: checking tokenization state", {
+                    {"id_slot", slot.id},
+                    {"n_prompt_tokens", (int)slot.n_prompt_tokens},
+                    {"prompt_tokens_empty", prompt_tokens.empty()},
+                    {"has_mtmd", prompt_tokens.has_mtmd_data()}
+                });
+
                 // we haven't tokenized the prompt yet - do it now:
                 if (prompt_tokens.empty() || slot.n_prompt_tokens == 0) {
                     LOG_VERBOSE("tokenizing prompt", {
@@ -4055,11 +4091,22 @@ void server_context::batch_pending_prompt(const int32_t n_ubatch, const int32_t 
                 int32_t ga_w = slot.ga_w;
                 const int32_t prompt_batch_i0 = batch.n_tokens;
 
+                LOG_INFO("about to load prompt tokens", {
+                    {"n_past_prompt", (int)slot.n_past_prompt},
+                    {"n_prompt_tokens", (int)slot.n_prompt_tokens},
+                    {"cache_size", slot.cache_tokens.size()}
+                });
+
                 // add prompt tokens for processing in the current batch
                 // TODO: the self-extend stuff here is a mess - simplify and/or abstract it somehow
                 while (slot.n_past_prompt < slot.n_prompt_tokens && batch.n_tokens < n_batch) {
                     // get next token to process
                     llama_token cur_tok = slot.prompt_tokens[slot.n_past_prompt];
+                    LOG_INFO("loading prompt token", {
+                        {"id_slot", slot.id},
+                        {"token_id", (int)cur_tok},
+                        {"position", (int)slot.n_past_prompt}
+                    });
                     if (cur_tok == LLAMA_TOKEN_NULL) {
                         break; // end of text chunk
                     }
@@ -4659,8 +4706,11 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
                         create_checkpoint_at_interval(slot, params_base);
                     }
                 }
+                fprintf(stderr, "DEBUG: skipping slot %d: i_batch=%d not in range [%d, %d)\n", slot.id, slot.i_batch, i, i + n_tokens);
                 continue; // continue loop of slots
             }
+
+            fprintf(stderr, "DEBUG: processing active slot %d for generation (i_batch=%d, n_decoded=%d)\n", slot.id, slot.i_batch, slot.n_decoded);
 
             // prompt evaluated for embedding
             if (slot.embedding) {
@@ -4699,6 +4749,9 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
             if (slot.uses_mtp() && slot.n_decoded == 0) {
                 (void) common_speculative_capture_output_hidden(slot.spec, ctx, tok_idx, slot.id, slot.n_past);
             }
+
+            fprintf(stderr, "DEBUG: generating token for slot %d, n_decoded=%d, stream=%s\n",
+                slot.id, slot.n_decoded, slot.params.stream ? "true" : "false");
 
             apply_server_biases(slot);
 
@@ -4771,6 +4824,10 @@ void server_context::process_batch_tokens(int32_t & n_batch) {
 }
 
 void server_context::update_slots() {
+    int n_proc = 0;
+    for (auto& s : slots) { if (s.state == SLOT_STATE_PROCESSING) n_proc++; }
+    fprintf(stderr, "DEBUG: update_slots called, n_processing=%d\n", n_proc);
+
     if (system_need_update) {
         system_prompt_update();
     }
@@ -4819,9 +4876,11 @@ void server_context::update_slots() {
     batch_pending_prompt(n_ubatch, n_batch, batch_type); // Prepare batch for prompt process
 
     if (batch.n_tokens == 0) {
-        LOG_VERBOSE("no tokens to decode", {});
+        fprintf(stderr, "DEBUG: no tokens to decode, returning early\n");
         return;
     }
+
+    fprintf(stderr, "DEBUG: decoded batch with %d tokens after prompt loading\n", (int)batch.n_tokens);
 
     LOG_VERBOSE("decoding batch", {
         {"n_tokens", batch.n_tokens},
@@ -4862,10 +4921,12 @@ void server_context::update_slots() {
         }
     }
 
+    fprintf(stderr, "DEBUG: calling process_batch_tokens with %d tokens in batch, n_batch=%d\n", (int)batch.n_tokens, n_batch);
+
     // process the created batch of tokens
     process_batch_tokens(n_batch); // Decode with batch
 
-    LOG_VERBOSE("run slots completed", {});
+    fprintf(stderr, "DEBUG: process_batch_tokens returned\n");
 }
 
 json server_context::model_meta() const {

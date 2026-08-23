@@ -59,6 +59,8 @@ struct slot_params {
 
     thinking_tokens think_tokens;
 
+    int32_t n_probs = 0; // number of token probabilities to include in partial/final responses (0=disabled)
+
     std::vector<std::string> antiprompt;
 
     bool timings_per_token = false;
